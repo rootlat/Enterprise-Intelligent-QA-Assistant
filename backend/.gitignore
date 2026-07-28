@@ -1,0 +1,55 @@
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 虚拟环境
+.env
+.venv/
+venv/
+
+# IDE 配置
+.vscode/
+.idea/
+
+# 日志
+*.log
+logs/
+
+# 运行时数据目录（用户上传文件、索引缓存）
+app/uploads/
+app/cache/
+
+# 数据库
+*.db
+*.sqlite3
+
+# 测试
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# 构建
+dist/
+build/
+*.egg-info/
+*.whl
+
+# 类型检查
+.mypy_cache/
+.ruff_cache/
+
+# 临时文件
+*.tmp
+*.swp
+*.swo
+
+# 模型文件（大文件不提交）
+models/
+.cache/
+*.bin
+*.safetensors
+
+# HuggingFace 缓存
+~/.cache/huggingface/

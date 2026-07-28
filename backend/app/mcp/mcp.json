@@ -1,0 +1,22 @@
+{
+   "mcpServers": {
+      "amap-maps": {
+         "command": "npx",
+         "args": [
+            "-y",
+            "@amap/amap-maps-mcp-server"
+         ],
+         "transport": "stdio",
+         "env": {
+            "AMAP_MAPS_API_KEY": "${AMAP_MAPS_API_KEY}"
+         }
+      },
+      "time": {
+         "command": "python",
+         "args": [
+            "tools/time.py"
+         ],
+         "transport": "stdio"
+      }
+   }
+}
