@@ -12,6 +12,8 @@ langchain-core>=0.2.0
 langchain-community>=0.2.0
 langchain-openai>=0.1.0
 langgraph>=0.1.0
+fastmcp>=3.0.0,<4.0.0
+mcp>=1.25.0,<2.0.0
 
 
 llama-index-core>=0.10.0
@@ -19,6 +21,7 @@ llama-index-vector-stores-milvus>=0.4.0
 llama-index-readers-file>=0.4.0
 llama-index-embeddings-dashscope>=0.1.0
 llama-index-retrievers-bm25>=0.1.0
+llama-index-embeddings-huggingface
 pymilvus>=2.3.0,<3.0.0
 
 
