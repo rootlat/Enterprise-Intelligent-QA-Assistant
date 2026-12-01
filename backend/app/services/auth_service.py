@@ -9,7 +9,7 @@ from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
 from app.core.redis import redis_client
-from app.dependencies.auth import create_access_token, create_refresh_token
+from app.dependencies.auth import create_access_token, create_refresh_token, get_jwt_secret_key
 from app.crud.user_crud import (
     get_user_by_email,
     get_user_by_username,
@@ -18,10 +18,33 @@ from app.crud.user_crud import (
     update_user,
     delete_user
 )
-from app.models.user import User
-from app.models.response import UserCreate, UserUpdate
+from app.models.user import User, UserCreate, UserUpdate
 
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+
+
+def _cache_user(user: User) -> None:
+    """写入用户缓存；Redis 不可用时静默降级，不影响主流程。"""
+    try:
+        user_data = {
+            k: v for k, v in user.__dict__.items()
+            if not k.startswith('_sa_') and k != 'hashed_password'
+        }
+        redis_client.setex(
+            f"user:{user.id}",
+            int(os.getenv('REDIS_EXPIRE_TIME', '3600')),
+            json.dumps(user_data, default=str)
+        )
+    except Exception:
+        pass
+
+
+def _cache_delete(*keys: str) -> None:
+    """删除缓存键；Redis 不可用时静默降级。"""
+    try:
+        redis_client.delete(*keys)
+    except Exception:
+        pass
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -50,9 +73,7 @@ def register_user(db: Session, user_create: UserCreate) -> User:
     hashed_password = get_password_hash(user_create.password)
     user_create.password = hashed_password
     user = create_user(db, user_create)
-
-    user_data = {k: v for k, v in user.__dict__.items() if not k.startswith('_sa_')}
-    redis_client.setex(f"user:{user.id}", int(os.getenv('REDIS_EXPIRE_TIME', '3600')), json.dumps(user_data, default=str))
+    _cache_user(user)
 
     return user
 
@@ -88,7 +109,15 @@ def login_user(db: Session, username_or_email: str, password: str):
     )
     refresh_token = create_refresh_token(data={"sub": user.id})
 
-    redis_client.setex(f"refresh_token:{user.id}", int(os.getenv('REDIS_EXPIRE_TIME', '3600')) * 24 * 7, refresh_token)
+    try:
+        redis_client.setex(
+            f"refresh_token:{user.id}",
+            int(os.getenv('REDIS_EXPIRE_TIME', '3600')) * 24 * 7,
+            refresh_token
+        )
+    except Exception:
+        # Redis 不可用时不阻断登录（将无法校验 refresh token 是否已被吊销）
+        pass
 
     return {
         "access_token": access_token,
@@ -99,15 +128,20 @@ def login_user(db: Session, username_or_email: str, password: str):
 
 def refresh_user_token(db: Session, refresh_token: str):
     try:
-        payload = jwt.decode(refresh_token, os.getenv('JWT_SECRET_KEY', ''), algorithms=[os.getenv('JWT_ALGORITHM', 'HS256')])
+        payload = jwt.decode(refresh_token, get_jwt_secret_key(), algorithms=[os.getenv('JWT_ALGORITHM', 'HS256')])
         user_id: int = payload.get("sub")
         if user_id is None:
             raise HTTPException(status_code=401, detail="Invalid refresh token")
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
 
-    stored_refresh_token = redis_client.get(f"refresh_token:{user_id}")
-    if stored_refresh_token != refresh_token:
+    try:
+        stored_refresh_token = redis_client.get(f"refresh_token:{user_id}")
+    except Exception:
+        # Redis 不可用时跳过吊销校验，仅依赖 JWT 自身签名与有效期
+        stored_refresh_token = None
+
+    if stored_refresh_token is not None and stored_refresh_token != refresh_token:
         raise HTTPException(status_code=401, detail="Refresh token not found")
 
     user = get_user_by_id(db, user_id)
@@ -137,9 +171,7 @@ def update_user_info(db: Session, user_id: int, user_update: UserUpdate) -> User
             raise HTTPException(status_code=400, detail="Email already registered")
 
     user = update_user(db, user, user_update)
-
-    user_data = {k: v for k, v in user.__dict__.items() if not k.startswith('_sa_')}
-    redis_client.setex(f"user:{user.id}", int(os.getenv('REDIS_EXPIRE_TIME', '3600')), json.dumps(user_data, default=str))
+    _cache_user(user)
 
     return user
 
@@ -150,13 +182,11 @@ def delete_user_account(db: Session, user_id: int) -> None:
         raise HTTPException(status_code=404, detail="User not found")
 
     delete_user(db, user)
-
-    redis_client.delete(f"user:{user_id}")
-    redis_client.delete(f"refresh_token:{user_id}")
+    _cache_delete(f"user:{user_id}", f"refresh_token:{user_id}")
 
 
 def logout_user_account(user_id: int) -> None:
-    redis_client.delete(f"refresh_token:{user_id}")
+    _cache_delete(f"refresh_token:{user_id}")
 
 
 def get_user_info(db: Session, user_id: int) -> Optional[User]:

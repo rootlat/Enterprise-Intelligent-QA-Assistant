@@ -146,10 +146,11 @@ def save_uploaded_file(
     """
     if upload_dir is None:
         upload_dir = os.getenv('UPLOAD_DIR', './app/uploads')
+    upload_dir = os.path.abspath(upload_dir)
     os.makedirs(upload_dir, exist_ok=True)
 
     safe_name, ext = generate_safe_filename(original_filename)
-    file_path = os.path.join(upload_dir, safe_name)
+    file_path = os.path.abspath(os.path.join(upload_dir, safe_name))
 
     # 文件名冲突时追加序号：姓名.txt → 姓名_1.txt → 姓名_2.txt
     if os.path.exists(file_path):
@@ -157,7 +158,7 @@ def save_uploaded_file(
         counter = 1
         while os.path.exists(file_path):
             safe_name = f"{name_part}_{counter}{ext}"
-            file_path = os.path.join(upload_dir, safe_name)
+            file_path = os.path.abspath(os.path.join(upload_dir, safe_name))
             counter += 1
 
     with open(file_path, "wb") as f:

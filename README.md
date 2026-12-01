@@ -30,6 +30,7 @@ Enterprise Intelligent Q&A Assistant —— 基于 RAG（检索增强生成）�
 | 缓存 | Redis |
 | 文档索引 | LlamaIndex |
 | LLM | 阿里云通义千问 (DashScope) |
+| 模型分级 | `qwen-plus`（普通回答）、`qwen3.8-max`（复杂问题）、`qwen-flash`（分类/验证/摘要） |
 | 嵌入模型 | text-embedding-v4 (DashScope) |
 | 重排序模型 | cross-encoder/ms-marco-MiniLM-L-6-v2 |
 | 工具协议 | MCP (Model Context Protocol) |
@@ -260,7 +261,7 @@ Enterprise-Intelligent-QA-Assistant/
 
 | 方法 | 路径 | 说明 | 权限 |
 |------|------|------|------|
-| POST | `/api/qa/index/build` | 构建索引 | 登录 |
+| POST | `/api/qa/index/build` | 构建索引（仅允许数据/上传目录） | 管理员 |
 | GET | `/api/qa/index/stats` | 获取索引统计 | 登录 |
 | POST | `/api/qa/index/delete` | 删除索引 | 管理员 |
 | POST | `/api/qa/index/rebuild` | 重建索引 | 管理员 |
@@ -305,6 +306,23 @@ Enterprise-Intelligent-QA-Assistant/
 > **安全提示**: 请在首次登录后立即修改管理员密码。
 
 ## 开发说明
+
+### 数据库迁移与测试
+
+应用启动时自动执行版本化迁移，迁移记录保存在 `schema_migrations` 表：
+
+```bash
+cd backend
+python -m app.core.migrations
+```
+
+安装开发依赖并运行关键链路测试：
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
 
 ### 日志
 

@@ -17,7 +17,7 @@ class ToolSynthesizeNode(BaseAgentNode):
         super().__init__()
         self.llm = llm
 
-    def synthesize(self, state: AgentState) -> Dict[str, Any]:
+    async def synthesize(self, state: AgentState) -> Dict[str, Any]:
         """
         基于工具调用结果生成自然语言回答。
         
@@ -98,7 +98,7 @@ class ToolSynthesizeNode(BaseAgentNode):
             prompt = ChatPromptTemplate.from_messages(messages)
             chain = prompt | self.llm
             
-            response = chain.invoke({
+            response = await chain.ainvoke({
                 "query": state["user_query"],
                 "tool_name": tool_name,
                 "tool_args": tool_args_text,

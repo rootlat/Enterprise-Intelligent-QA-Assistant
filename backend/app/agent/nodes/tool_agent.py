@@ -83,7 +83,9 @@ class ToolAgentNode(BaseAgentNode):
                 "error": None
             }
 
-            logger.info(f"Tool call successful: {tool_name} -> {result_str[:200]}...")
+            # 只输出调用了哪个工具，原始结果仅记录到 debug
+            logger.info(f"[ToolAgent] 调用工具: {tool_name}")
+            logger.debug(f"[ToolAgent] 参数: {tool_args} | 结果: {result_str[:200]}...")
             new_step = self._create_step("ToolAgent", "completed", input_data, {"result": result}, step_id)
 
             return {

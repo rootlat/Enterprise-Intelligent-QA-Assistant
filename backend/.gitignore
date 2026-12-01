@@ -44,6 +44,7 @@ build/
 *.tmp
 *.swp
 *.swo
+_diag_now.py
 
 # 模型文件（大文件不提交）
 models/

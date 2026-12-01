@@ -1,6 +1,6 @@
-from typing import Dict, Any, Optional, List
+import os
+from typing import Dict, Any, Optional, List, Callable, Union
 from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.memory import MemorySaver
 
 from app.agent.state import AgentState
 from app.agent.nodes.supervisor import SupervisorNode
@@ -16,8 +16,19 @@ from app.mcp.client import MCPManager
 from app.utils.logger import logger
 
 
-def create_workflow(llm, index_manager: IndexManager, mcp_manager: Optional[MCPManager] = None) -> StateGraph:
+def create_workflow(llm, index_manager_or_factory: Union[IndexManager, Callable[[], IndexManager]],
+                    mcp_manager: Optional[MCPManager] = None, fast_llm=None,
+                    complex_llm=None) -> StateGraph:
+    """创建 LangGraph 工作流。
+
+    index_manager_or_factory 可以是：
+      - IndexManager 实例（老行为，workflow 构建时已初始化）
+      - Callable[[], IndexManager]（新行为，真正的懒加载，只有 retriever 节点被调用时才触发 Milvus 连接）
+        → chat/simple 路径完全不碰 Milvus
+    """
     workflow = StateGraph(AgentState)
+    # 辅助节点用快模型：分类/校验/纠错只输出短 JSON，不需要主模型
+    fast_llm = fast_llm or llm
 
     # 构建 tools_json（含参数定义），传递给 Supervisor prompt
     tools_json = "[]"
@@ -43,17 +54,17 @@ def create_workflow(llm, index_manager: IndexManager, mcp_manager: Optional[MCPM
             tools_info.append(tool_info)
         tools_json = json.dumps(tools_info, ensure_ascii=False, indent=2) if tools_info else "[]"
     
-    logger.info(f"Tools JSON for Supervisor (first 500 chars): {tools_json[:500]}")
-    logger.info(f"Total tools count: {len(mcp_manager.tools) if mcp_manager and hasattr(mcp_manager, 'tools') else 0}")
+    logger.debug(f"Tools JSON for Supervisor (first 500 chars): {tools_json[:500]}")
+    logger.debug(f"Total tools count: {len(mcp_manager.tools) if mcp_manager and hasattr(mcp_manager, 'tools') else 0}")
 
     # 创建节点实例
-    supervisor_node = SupervisorNode(llm, tools_json)
-    retriever_node = RetrieverNode(index_manager)
-    qa_agent_node = QAAgentNode(llm)
-    validator_node = ValidatorNode(llm)
-    corrector_node = CorrectorNode(llm)
+    supervisor_node = SupervisorNode(fast_llm, tools_json)
+    retriever_node = RetrieverNode(index_manager_or_factory)  # 传入 IndexManager 或工厂 lambda
+    qa_agent_node = QAAgentNode(llm, complex_llm=complex_llm)
+    validator_node = ValidatorNode(fast_llm)
+    corrector_node = CorrectorNode(fast_llm)
     tool_agent_node = ToolAgentNode(mcp_manager)
-    tool_synthesizer_node = ToolSynthesizeNode(llm)
+    tool_synthesizer_node = ToolSynthesizeNode(fast_llm)
     synthesizer_node = SynthesizerNode(llm)
 
     # 添加节点
@@ -71,7 +82,10 @@ def create_workflow(llm, index_manager: IndexManager, mcp_manager: Optional[MCPM
         "supervisor",
         lambda state: state.get("task_type", "simple"),
         {
-            "simple": "retriever",
+            # 由 Supervisor 主节点决定路径：
+            # simple/chat 直接问答（快），retrieval/complex 走 RAG，tool 调工具
+            "simple": "qa_agent",
+            "chat": "qa_agent",
             "retrieval": "retriever",
             "complex": "retriever",
             "tool": "tool_agent",
@@ -79,17 +93,41 @@ def create_workflow(llm, index_manager: IndexManager, mcp_manager: Optional[MCPM
     )
 
     workflow.add_edge("retriever", "qa_agent")
-    workflow.add_edge("qa_agent", "validator")
+    # ENABLE_VALIDATION=false 可跳过校验/纠错，检索类问题也只调用 2 次模型（分类+生成）
+    enable_validation = os.getenv('ENABLE_VALIDATION', 'true').lower() == 'true'
+    if not enable_validation:
+        workflow.add_edge("qa_agent", "synthesizer")
+    else:
+        # 直接问答（simple/chat）无需验证，直接进入最终合成；需要文档依据的问题仍走验证+纠错
+        workflow.add_conditional_edges(
+            "qa_agent",
+            lambda state: "direct" if state.get("task_type") in ("chat", "simple") else "validate",
+            {
+                "direct": "synthesizer",
+                "validate": "validator",
+            }
+        )
+
+    # 纠错循环：validator -> corrector -> validator，超过最大次数后进入 synthesizer
+    max_correction_attempts = int(os.getenv('MAX_CORRECTION_ATTEMPTS', '2'))
+
+    def _route_after_validation(state: AgentState) -> str:
+        validation_result = state.get("validation_result") or {}
+        attempts = state.get("correction_attempts", 0)
+        if validation_result.get("needs_correction", False) and attempts < max_correction_attempts:
+            return "correct"
+        return "synth"
+
     workflow.add_conditional_edges(
         "validator",
-        lambda state: "correct" if (state.get("validation_result") or {}).get("needs_correction", False) else "synth",
+        _route_after_validation,
         {
             "correct": "corrector",
             "synth": "synthesizer",
         }
     )
-    workflow.add_edge("corrector", "synthesizer")
-    
+    workflow.add_edge("corrector", "validator")
+
     # 工具调用路径
     workflow.add_edge("tool_agent", "tool_synthesizer")
     workflow.add_edge("tool_synthesizer", "synthesizer")
@@ -100,8 +138,8 @@ def create_workflow(llm, index_manager: IndexManager, mcp_manager: Optional[MCPM
     # 设置入口点
     workflow.set_entry_point("supervisor")
 
-    memory = MemorySaver()
-    app = workflow.compile(checkpointer=memory)
+    # 每轮请求都会传入完整状态，无需 checkpointer（MemorySaver 只会在进程内无限累积会话，造成内存泄漏）
+    app = workflow.compile()
 
     return app
 

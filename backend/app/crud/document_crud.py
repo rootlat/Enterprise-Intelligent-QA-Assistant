@@ -52,6 +52,48 @@ def create_document(
     return document
 
 
+def upsert_document(
+    db: Session,
+    *,
+    file_name: str,
+    file_path: str,
+    file_hash: str,
+    file_size: int,
+    file_ext: str,
+    owner_id: Optional[int] = None,
+    is_global: bool = False,
+    source_type: str = DocumentSource.UPLOAD,
+    category_id: Optional[int] = None,
+) -> Document:
+    """按文件路径幂等创建或更新文档元数据。"""
+    document = get_document_by_path(db, file_path)
+    if document is None:
+        return create_document(
+            db=db,
+            file_name=file_name,
+            file_path=file_path,
+            file_hash=file_hash,
+            file_size=file_size,
+            file_ext=file_ext,
+            owner_id=owner_id,
+            is_global=is_global,
+            source_type=source_type,
+            category_id=category_id,
+        )
+
+    document.file_name = file_name
+    document.file_hash = file_hash
+    document.file_size = file_size
+    document.file_ext = file_ext
+    document.owner_id = owner_id
+    document.is_global = is_global
+    document.source_type = source_type
+    document.category_id = category_id
+    db.commit()
+    db.refresh(document)
+    return document
+
+
 def get_document_by_id(db: Session, document_id: int) -> Optional[Document]:
     """
     根据ID获取文档

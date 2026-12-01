@@ -1,8 +1,9 @@
 import os
 import json
+import asyncio
 from fastapi import APIRouter, Query, BackgroundTasks, Depends, UploadFile, File, HTTPException, Body
 from fastapi.responses import StreamingResponse
-from typing import Optional, List, AsyncGenerator
+from typing import Optional, List, AsyncGenerator, Any
 from sqlalchemy.orm import Session
 
 from app.models.response import ResponseModel
@@ -14,6 +15,23 @@ from app.core.database import get_db
 router = APIRouter(prefix="/api/qa", tags=["QA"])
 
 
+def _extract_response_text(result: Any) -> str:
+    """从工作流最终状态中提取可返回的纯文本回答。"""
+    if not isinstance(result, dict):
+        return str(result) if result is not None else ""
+
+    final_response = result.get("final_response")
+    if isinstance(final_response, dict):
+        final_response = final_response.get("content") or final_response.get("answer")
+    if final_response:
+        return str(final_response)
+
+    qa_answer = result.get("qa_answer")
+    if isinstance(qa_answer, dict):
+        qa_answer = qa_answer.get("content") or qa_answer.get("answer")
+    return str(qa_answer) if qa_answer else ""
+
+
 @router.post("/ask", response_model=ResponseModel[Optional[dict]])
 async def ask_question(
     query: str = Body(..., embed=True, description="用户查询问题"),
@@ -22,7 +40,7 @@ async def ask_question(
     db: Session = Depends(get_db)
 ):
     try:
-        result = qa_service.ask_question(
+        result = await qa_service.ask_question(
             query, session_uuid,
             user_id=current_user.id,
             is_admin=current_user.role == "admin",
@@ -89,10 +107,7 @@ async def _stream_ask(query: str, session_uuid: Optional[str], current_user: Use
             tool_count = len(available_tools)
             
             if tool_count > 0:
-                logger.info(f"[Stream] 检测到 {tool_count} 个可用 MCP 工具")
-                weather_tools = [t for t in available_tools if 'weather' in t.get('name', '').lower()]
-                if weather_tools:
-                    logger.info(f"[Stream] 已加载天气查询工具: {[t.get('name') for t in weather_tools]}")
+                logger.debug(f"[Stream] 检测到 {tool_count} 个可用 MCP 工具")
             else:
                 diagnostic_data = json.dumps({
                     'type': 'diagnostic',
@@ -111,7 +126,8 @@ async def _stream_ask(query: str, session_uuid: Optional[str], current_user: Use
             app = qa_service._get_workflow_app()
 
             # 加载对话历史（从 Redis 缓存 / 数据库），实现记忆持久化
-            langchain_messages = [HumanMessage(content=query)]
+            # 注意：历史必须在当前查询之前，否则 qa_agent 会把上一条历史消息当成当前问题
+            langchain_messages = []
             if session_uuid:
                 try:
                     context_window = conversation_service.get_context_window(db, session_uuid, current_user.id)
@@ -128,6 +144,9 @@ async def _stream_ask(query: str, session_uuid: Optional[str], current_user: Use
                     logger.info(f"[Stream] 加载对话历史 {len(context_window) - 1} 条消息")
                 except Exception as hist_err:
                     logger.warning(f"[Stream] 加载对话历史失败: {hist_err}")
+
+            # 当前查询放在历史之后
+            langchain_messages.append(HumanMessage(content=query))
 
             initial_state = {
                 "messages": langchain_messages,
@@ -174,10 +193,16 @@ async def _stream_ask(query: str, session_uuid: Optional[str], current_user: Use
                         yield f"data: {json.dumps({'type': 'info', 'message': '正在检索文档...'}, ensure_ascii=False)}\n\n"
                     elif node_name == "tool_agent":
                         yield f"data: {json.dumps({'type': 'info', 'message': '正在调用工具...'}, ensure_ascii=False)}\n\n"
+                    elif node_name == "corrector" and final_response_text:
+                        # 纠错会重新生成整段回答：清空已输出的初版回答并通知前端重置，
+                        # 避免出现“前半段说不知道、后半段又回答”的拼接内容
+                        final_response_text = ""
+                        yield f"data: {json.dumps({'type': 'reset', 'reason': 'correction'}, ensure_ascii=False)}\n\n"
 
                 # --- 节点结束：收集结果 ---
                 elif kind == "on_chain_end":
-                    if node_name == "supervisor":
+                    # 同一节点会触发多次 on_chain_end（外层 Runnable 与节点本身），只处理一次
+                    if node_name == "supervisor" and not supervisor_done:
                         output = event["data"].get("output", {})
                         # output 可能是 dict、AIMessage 或其他类型，统一转为 dict
                         if not isinstance(output, dict):
@@ -207,33 +232,27 @@ async def _stream_ask(query: str, session_uuid: Optional[str], current_user: Use
                             token_sent = True
                             yield f"data: {json.dumps({'type': 'token', 'content': token_content}, ensure_ascii=False)}\n\n"
 
-            # ---- 回退机制：如果没有收到 token，使用 ainvoke 获取完整结果 ----
-            if not token_sent:
-                logger.warning("[Stream] astream_events 未收到 token，回退到 ainvoke 模式")
-                from app.agent.workflow import execute_workflow
-                result = await execute_workflow(app, query, session_uuid,
-                                                user_id=current_user.id,
-                                                is_admin=current_user.role == "admin")
+            # 工作流只执行一次。若模型未产生 token 事件，或最终状态与已输出内容不同，
+            # 直接复用已经得到的最终状态，禁止再次调用 ainvoke 重跑工作流。
+            final_response = _extract_response_text(final_result)
+            if final_response and final_response != final_response_text:
+                if final_response_text:
+                    final_response_text = ""
+                    yield f"data: {json.dumps({'type': 'reset', 'reason': 'final_state'}, ensure_ascii=False)}\n\n"
 
-                final_response = result.get('final_response', '')
-                if isinstance(final_response, dict):
-                    final_response = final_response.get('content', '')
-                elif not isinstance(final_response, str):
-                    final_response = str(final_response)
+                # 无 token 事件时按小块发送，避免一次巨大的单事件阻塞前端。
+                chunk_size = 32
+                for start in range(0, len(final_response), chunk_size):
+                    piece = final_response[start:start + chunk_size]
+                    final_response_text += piece
+                    yield f"data: {json.dumps({'type': 'token', 'content': piece}, ensure_ascii=False)}\n\n"
+                token_sent = True
 
-                if not final_response:
-                    final_response = result.get('qa_answer', '')
-                    if isinstance(final_response, dict):
-                        final_response = final_response.get('content', '')
-                    elif not isinstance(final_response, str):
-                        final_response = str(final_response)
+            if not final_response_text:
+                raise RuntimeError("工作流已完成，但未生成任何回答内容")
 
-                if final_response:
-                    # 逐字发送作为回退
-                    for char in final_response:
-                        yield f"data: {json.dumps({'type': 'token', 'content': char}, ensure_ascii=False)}\n\n"
-                        await asyncio.sleep(0.01)
-                    final_response_text = final_response
+            # 验证、纠错和最终合成都已完成，此时才允许同一会话继续提问。
+            yield f"data: {json.dumps({'type': 'answer_complete'}, ensure_ascii=False)}\n\n"
 
             logger.info(f"[Stream] 流式输出完成，总长度: {len(final_response_text)} 字符")
 
@@ -363,7 +382,9 @@ async def upload_document(
             try:
                 update_document_status(db, document.id, DocumentStatus.INDEXING)
 
-                index_result = qa_service.add_documents(
+                # 索引为同步 CPU/IO 密集操作，放入线程池避免阻塞事件循环
+                index_result = await asyncio.to_thread(
+                    qa_service.add_documents,
                     file_paths=[file_path],
                     owner_id=current_user.id,
                     is_global=is_global,
@@ -430,27 +451,28 @@ async def upload_document(
 
 
 @router.post("/index/build", response_model=ResponseModel[dict])
-async def build_index(
+def build_index(
     document_path: Optional[str] = Query(None, description="文档路径"),
     is_global: bool = Query(False, description="是否设为全局索引"),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_admin_user),
+    db: Session = Depends(get_db),
 ):
-    if is_global and current_user.role != "admin":
-        raise HTTPException(status_code=403, detail="只有管理员可以构建全局索引")
-    
     try:
         result = qa_service.build_index(
             document_path=document_path,
             owner_id=current_user.id,
-            is_global=is_global
+            is_global=is_global,
+            db=db,
         )
+        if result.get("status") == "error":
+            return ResponseModel.error(code=400, message=result.get("message", "索引构建失败"))
         return ResponseModel.success(data=result)
     except Exception as e:
         return ResponseModel.error(code=500, message=str(e))
 
 
 @router.get("/index/stats", response_model=ResponseModel[dict])
-async def get_index_stats():
+def get_index_stats(_current_user: User = Depends(get_current_user)):
     try:
         stats = qa_service.get_index_stats()
         return ResponseModel.success(data=stats)
@@ -459,7 +481,7 @@ async def get_index_stats():
 
 
 @router.post("/index/delete", response_model=ResponseModel[dict])
-async def delete_index(
+def delete_index(
     current_user: User = Depends(get_current_user)
 ):
     if current_user.role != "admin":
@@ -473,7 +495,7 @@ async def delete_index(
 
 
 @router.post("/index/rebuild", response_model=ResponseModel[dict])
-async def rebuild_index(
+def rebuild_index(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -494,7 +516,7 @@ async def rebuild_index(
 
 
 @router.post("/index/import-defaults", response_model=ResponseModel[dict])
-async def import_default_documents(
+def import_default_documents(
     force: bool = Query(False, description="是否强制重新导入（忽略已存在的预设文档）"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -750,17 +772,30 @@ async def delete_document(
     if document.owner_id != current_user.id and current_user.role != "admin":
         return ResponseModel.error(code=403, message="无权删除此文档")
     
-    # 删除向量库中的文档
     try:
-        qa_service.delete_document_by_path(document.file_path)
+        index_result = await asyncio.to_thread(
+            qa_service.delete_document_by_path,
+            document.file_path,
+        )
+        if index_result.get("status") != "success":
+            return ResponseModel.error(
+                code=500,
+                message=f"索引删除失败，数据库和文件未变更: {index_result.get('message')}",
+            )
     except Exception as e:
-        logger.warning(f"从向量库删除文档失败 (file_path={document.file_path}): {e}")
-    
-    # 删除本地文件
+        logger.error(f"从向量库删除文档失败 (file_path={document.file_path}): {e}")
+        return ResponseModel.error(
+            code=500,
+            message=f"索引删除失败，数据库和文件未变更: {e}",
+        )
+
     file_path = document.file_path
-    delete_file(file_path)
-    
-    # 删除数据库记录
+    if os.path.exists(file_path) and not delete_file(file_path):
+        return ResponseModel.error(
+            code=500,
+            message="索引已删除，但本地文件删除失败；数据库记录已保留，可稍后重试",
+        )
+
     crud_delete_document(db, document_id)
 
     return ResponseModel.success(
@@ -770,18 +805,21 @@ async def delete_document(
 
 
 @router.post("/documents/delete", response_model=ResponseModel[dict])
-async def delete_user_documents(
-    current_user: User = Depends(get_current_user)
+def delete_user_documents(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     try:
-        result = qa_service.delete_user_documents(current_user.id)
+        result = qa_service.delete_user_documents(current_user.id, db)
+        if result.get("status") != "success":
+            return ResponseModel.error(code=500, message=result.get("message", "删除失败"))
         return ResponseModel.success(data=result)
     except Exception as e:
         return ResponseModel.error(code=500, message=str(e))
 
 
 @router.get("/tools/list", response_model=ResponseModel[dict])
-async def list_tools():
+def list_tools(_current_user: User = Depends(get_current_user)):
     try:
         tools = qa_service.list_tools()
         return ResponseModel.success(data=tools)

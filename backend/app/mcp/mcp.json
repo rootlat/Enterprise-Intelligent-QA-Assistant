@@ -3,6 +3,7 @@
       "amap-maps": {
          "command": "npx",
          "args": [
+            "--prefer-offline",
             "-y",
             "@amap/amap-maps-mcp-server"
          ],

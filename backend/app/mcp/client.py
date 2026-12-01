@@ -51,6 +51,8 @@ class MCPManager:
                 
                 # 如果是 Python 脚本，将 args 中的相对路径转换为绝对路径
                 if server_config.get("command") == "python":
+                    # 用当前后端解释器启动，避免 PATH 中的 python 缺少 fastmcp 等依赖
+                    servers[name]["command"] = sys.executable
                     args = servers[name].get("args", [])
                     new_args = []
                     for arg in args:
@@ -58,7 +60,7 @@ class MCPManager:
                         if "/" in arg or "\\" in arg:
                             abs_path = os.path.join(mcp_dir, arg)
                             new_args.append(abs_path)
-                            logger.info(f"  路径转换：{arg} -> {abs_path}")
+                            logger.debug(f"  路径转换：{arg} -> {abs_path}")
                         else:
                             new_args.append(arg)
                     servers[name]["args"] = new_args
@@ -73,7 +75,7 @@ class MCPManager:
                 
                 # 设置工作目录为 mcp 目录，确保相对路径正确解析
                 servers[name]["cwd"] = mcp_dir
-                logger.info(f"  MCP 服务 [{name}]: cmd={server_config.get('command')}, args={servers[name].get('args')}")
+                logger.debug(f"  MCP 服务 [{name}]: cmd={server_config.get('command')}, args={servers[name].get('args')}")
 
             # 报告环境配置警告
             for err in load_errors:
@@ -106,12 +108,10 @@ class MCPManager:
                 self.tools = []
                 # 不抛出异常，允许服务继续启动（即使没有工具）
 
-            logger.info(f"✅ MCP 客户端初始化完成，已加载 {len(self.tools)} 个工具：")
-            if self.tools:
-                for tool in self.tools:
-                    logger.info(f"   - {tool.name}: {tool.description}")
-            else:
-                logger.info("   (无可用工具)")
+            # 只显示工具数量，工具明细仅记录到 debug，避免启动日志刷屏
+            logger.info(f"MCP 初始化完成，已加载 {len(self.tools)} 个工具")
+            for tool in self.tools:
+                logger.debug(f"   - {tool.name}: {tool.description}")
                 
         except Exception as e:
             logger.error(f"MCP 客户端初始化失败：{e}")

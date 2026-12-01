@@ -2,8 +2,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from app.models.user import User
-from app.models.response import UserCreate, UserUpdate
+from app.models.user import User, UserCreate, UserUpdate
 
 
 def get_user_by_email(db: Session, email: str) -> Optional[User]:

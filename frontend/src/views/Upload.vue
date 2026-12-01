@@ -14,7 +14,6 @@ import {
    type UploadResult,
    type Document,
    type DocumentsStats,
-   type DocumentsResponse,
    type Category
 } from '@/api/qa'
 import { ElMessage, ElUpload, ElPagination, ElTable, ElTableColumn, ElCheckbox, ElMessageBox, ElSelect, ElOption, ElTag } from 'element-plus'
@@ -300,7 +299,7 @@ async function handleRemoveDocument(documentId: number, fileName: string) {
    }
 }
 
-async function handleChangeCategory(doc: Document, newCategoryId: number | null) {
+async function handleChangeCategory(doc: Document | Record<string, any>, newCategoryId: number | null) {
    if (doc.category_id === newCategoryId) return
    const docId = doc.id
    operatingDocIds.value.add(docId)

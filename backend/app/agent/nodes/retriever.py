@@ -1,4 +1,4 @@
-from typing import Dict, Any
+from typing import Dict, Any, Callable, Union
 
 import os
 
@@ -9,9 +9,26 @@ from app.utils.logger import logger
 
 
 class RetrieverNode(BaseAgentNode):
-    def __init__(self, index_manager: IndexManager):
+    """检索器节点。
+
+    index_manager 可以是 IndexManager 实例，也可以是工厂函数。
+    只有 retrieve() 被实际调用时才会触发 IndexManager 初始化（→ Milvus 连接）。
+    chat/simple/tool 路径永远不会碰这里。
+    """
+
+    def __init__(self, index_manager_or_factory: Union[IndexManager, Callable[[], IndexManager]]):
         super().__init__()
-        self.index_manager = index_manager
+        self._im_or_factory = index_manager_or_factory
+        self._index_manager: IndexManager | None = None
+
+    @property
+    def index_manager(self) -> IndexManager:
+        if self._index_manager is None:
+            if callable(self._im_or_factory):
+                self._index_manager = self._im_or_factory()
+            else:
+                self._index_manager = self._im_or_factory
+        return self._index_manager
 
     def retrieve(self, state: AgentState) -> Dict[str, Any]:
         input_data = {"query": state["user_query"]}
@@ -23,11 +40,14 @@ class RetrieverNode(BaseAgentNode):
 
             logger.info(f"[Retriever] 开始检索查询: {state['user_query'][:80]}...")
             
+            # 不做向量相似度硬过滤：DashScope 的相似度普遍偏低，
+            # 硬阈值会把相关内容全部滤掉（表现为“参考文档未包含相关信息”）。
+            # 召回质量交给 RRF 融合排序保证。
+            use_reranker = os.getenv('ENABLE_RERANKER', 'false').lower() == 'true'
             result = self.index_manager.hybrid_search(
                 query=state["user_query"],
                 top_k=int(os.getenv('MAX_RETRIEVED_DOCUMENTS', '10')),
-                similarity_threshold=float(os.getenv('RETRIEVAL_SIMILARITY_THRESHOLD', '0.3')),
-                use_reranker=False,
+                use_reranker=use_reranker,
                 user_id=user_id,
                 is_admin=is_admin
             )

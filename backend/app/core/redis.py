@@ -7,5 +7,8 @@ redis_client = redis.Redis(
     port=int(os.getenv('REDIS_PORT', '6379')),
     password=os.getenv('REDIS_PASSWORD', '') or None,
     db=int(os.getenv('REDIS_DB', '1')),
-    decode_responses=True
+    decode_responses=True,
+    protocol=2,
+    socket_connect_timeout=float(os.getenv('REDIS_CONNECT_TIMEOUT', '2')),
+    socket_timeout=float(os.getenv('REDIS_SOCKET_TIMEOUT', '2')),
 )

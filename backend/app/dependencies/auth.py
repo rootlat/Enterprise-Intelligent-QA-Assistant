@@ -11,8 +11,20 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.redis import redis_client
 from app.models.user import User, UserRole
+from app.utils.logger import logger
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+
+
+def get_jwt_secret_key() -> str:
+    """获取 JWT 密钥，未配置时直接报错，避免用空密钥签发/校验 token。"""
+    secret = os.getenv('JWT_SECRET_KEY', '')
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="服务端未配置 JWT_SECRET_KEY，无法签发或校验令牌",
+        )
+    return secret
 
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
@@ -24,7 +36,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     else:
         expire = datetime.now(timezone.utc) + timedelta(minutes=int(os.getenv('JWT_ACCESS_TOKEN_EXPIRE_MINUTES', '60')))
     to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, os.getenv('JWT_SECRET_KEY', ''), algorithm=os.getenv('JWT_ALGORITHM', 'HS256'))
+    encoded_jwt = jwt.encode(to_encode, get_jwt_secret_key(), algorithm=os.getenv('JWT_ALGORITHM', 'HS256'))
     return encoded_jwt
 
 
@@ -32,7 +44,7 @@ def create_refresh_token(data: dict):
     expire = datetime.now(timezone.utc) + timedelta(days=int(os.getenv('JWT_REFRESH_TOKEN_EXPIRE_DAYS', '7')))
     to_encode = data.copy()
     to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, os.getenv('JWT_SECRET_KEY', ''), algorithm=os.getenv('JWT_ALGORITHM', 'HS256'))
+    encoded_jwt = jwt.encode(to_encode, get_jwt_secret_key(), algorithm=os.getenv('JWT_ALGORITHM', 'HS256'))
     return encoded_jwt
 
 
@@ -46,23 +58,40 @@ async def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
-        payload = jwt.decode(token, os.getenv('JWT_SECRET_KEY', ''), algorithms=[os.getenv('JWT_ALGORITHM', 'HS256')])
+        payload = jwt.decode(token, get_jwt_secret_key(), algorithms=[os.getenv('JWT_ALGORITHM', 'HS256')])
         user_id: int = payload.get("sub")
         if user_id is None:
             raise credentials_exception
     except JWTError:
         raise credentials_exception
 
-    cached_user = redis_client.get(f"user:{user_id}")
-    if cached_user:
-        user_data = json.loads(cached_user)
-        user = User(**user_data)
-    else:
+    # Redis 仅作为缓存，不可用时降级到数据库查询，避免整个鉴权流程 500
+    user = None
+    try:
+        cached_user = redis_client.get(f"user:{user_id}")
+        if cached_user:
+            user = User(**json.loads(cached_user))
+    except Exception as cache_err:
+        logger.warning(f"读取用户缓存失败，降级到数据库: {cache_err}")
+        user = None
+
+    if user is None:
         user = db.query(User).filter(User.id == user_id).first()
         if user is None:
             raise credentials_exception
-        user_data = {k: v for k, v in user.__dict__.items() if not k.startswith('_sa_')}
-        redis_client.setex(f"user:{user_id}", int(os.getenv('REDIS_EXPIRE_TIME', '3600')), json.dumps(user_data, default=str))
+        # 缓存中不写入密码哈希
+        user_data = {
+            k: v for k, v in user.__dict__.items()
+            if not k.startswith('_sa_') and k != 'hashed_password'
+        }
+        try:
+            redis_client.setex(
+                f"user:{user_id}",
+                int(os.getenv('REDIS_EXPIRE_TIME', '3600')),
+                json.dumps(user_data, default=str)
+            )
+        except Exception as cache_err:
+            logger.warning(f"写入用户缓存失败: {cache_err}")
 
     if not user.is_active:
         raise HTTPException(status_code=400, detail="Inactive user")

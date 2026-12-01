@@ -97,7 +97,7 @@ export async function askQuestion(query: string, sessionUuid?: string): Promise<
 }
 
 export interface SSEMessage {
-   type: 'start' | 'session_created' | 'phase' | 'context_loaded' | 'info' | 'token' | 'done' | 'error' | 'node_executed' | 'diagnostic'
+   type: 'start' | 'session_created' | 'phase' | 'context_loaded' | 'info' | 'token' | 'reset' | 'done' | 'error' | 'node_executed' | 'diagnostic' | 'answer_complete'
    content?: string
    message?: string
    phase?: string
@@ -186,6 +186,11 @@ export async function streamQuestion(
                      hasError = true
                   }
 
+                  // 纠错重答：丢弃已累积的初版回答
+                  if (event.type === 'reset') {
+                     fullResponse = ''
+                  }
+
                   if (event.type === 'token' && event.content) {
                      fullResponse += event.content
                      if (onToken) onToken(event.content)
@@ -215,6 +220,9 @@ export async function streamQuestion(
                   }
                   if (event.type === 'error') {
                      hasError = true
+                  }
+                  if (event.type === 'reset') {
+                     fullResponse = ''
                   }
                   if (event.type === 'token' && event.content) {
                      fullResponse += event.content
@@ -285,7 +293,7 @@ export async function uploadDocuments(
       formData.append('files', file)
    })
    // 将空字符串/null 统一转为 undefined（不发送该参数），后端默认为未分类
-   const safeCategoryId = (categoryId === null || categoryId === undefined || categoryId === '' || Number.isNaN(Number(categoryId)))
+   const safeCategoryId = (categoryId === null || categoryId === undefined || String(categoryId) === '' || Number.isNaN(Number(categoryId)))
       ? undefined
       : Number(categoryId)
    return service.post('/qa/upload', formData, {
@@ -306,7 +314,7 @@ export async function listDocuments(
    isEnabled?: boolean | null,
    search?: string
 ): Promise<ResponseModel<DocumentsResponse>> {
-   const safeCategoryId = (categoryId === null || categoryId === undefined || categoryId === '' || Number.isNaN(Number(categoryId)))
+   const safeCategoryId = (categoryId === null || categoryId === undefined || String(categoryId) === '' || Number.isNaN(Number(categoryId)))
       ? undefined
       : Number(categoryId)
    return service.get('/qa/documents', {

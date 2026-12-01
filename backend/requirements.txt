@@ -1,50 +1,46 @@
-fastapi>=0.100.0
-uvicorn>=0.20.0
-pydantic>=2.5.0
-pydantic-settings>=2.0.0
-python-dotenv>=1.0.0
-python-multipart>=0.0.6
-httpx>=0.25.0
+# Exact direct dependency versions validated with Python 3.11.
+fastapi==0.162.0
+uvicorn==0.54.0
+pydantic==2.14.2
+pydantic-settings==2.16.2
+python-dotenv==1.2.4
+python-multipart==0.0.33
+httpx==0.28.1
 
+langchain==1.4.8
+langchain-core==1.7.4
+langchain-community==0.4.2
+langchain-openai==1.7.3
+langgraph==1.2.19
+fastmcp==3.2.4
+mcp==1.29.0
+langchain-mcp-adapters==0.3.2
 
-langchain>=0.2.14
-langchain-core>=0.2.0
-langchain-community>=0.2.0
-langchain-openai>=0.1.0
-langgraph>=0.1.0
-fastmcp>=3.0.0,<4.0.0
-mcp>=1.25.0,<2.0.0
+llama-index-core==0.14.25
+llama-index-vector-stores-milvus==1.2.0
+llama-index-readers-file==0.7.0
+llama-index-embeddings-dashscope==0.6.0
+llama-index-retrievers-bm25==0.8.0
+llama-index-embeddings-huggingface==0.8.0
+pymilvus==2.6.17
 
+python-docx==1.2.0
+pdfplumber==0.11.10
+pdfminer.six==20260107
+pypdf==6.21.4
+Pillow==13.0.0
 
-llama-index-core>=0.10.0
-llama-index-vector-stores-milvus>=0.4.0
-llama-index-readers-file>=0.4.0
-llama-index-embeddings-dashscope>=0.1.0
-llama-index-retrievers-bm25>=0.1.0
-llama-index-embeddings-huggingface
-pymilvus>=2.3.0,<3.0.0
+sentence-transformers==6.2.0
+numpy==2.4.6
 
+sqlalchemy==2.1.6
+pymysql==1.2.3
+redis==8.1.0
 
-python-docx>=1.1.0
-pdfplumber>=0.11.0
-pdfminer.six>=20231228
-pypdf>=4.0.0
-Pillow>=10.0.0
+python-jose==3.5.0
+cryptography==50.0.2
+passlib==1.7.4
+bcrypt==5.0.0
 
-
-sentence-transformers>=2.6.0
-numpy>=1.26.0
-
-
-sqlalchemy>=2.0.0
-pymysql>=1.1.0
-redis>=5.0.0
-
-
-python-jose>=3.3.0
-cryptography>=41.0.0
-passlib>=1.7.4
-bcrypt>=4.0.0
-
-
-langchain-mcp-adapters>=0.1.0
+PyYAML==6.0.3
+pytz==2026.6

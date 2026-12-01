@@ -35,6 +35,7 @@ class ValidationResult(TypedDict):
     confidence_score: float
     issues: List[str]
     corrected_answer: Optional[str]
+    needs_correction: bool
 
 
 class TaskStep(TypedDict):
@@ -64,24 +65,25 @@ def create_task_step(step_id: str, agent_name: str, status: str,
 
 
 class AgentState(TypedDict):
-    messages: Annotated[List[BaseMessage], add_messages]
-    user_query: str
-    task_type: str
-    task_subtasks: List[str]
-    current_step: int
-    retrieval_result: Optional[RetrievalResult]
-    qa_answer: Optional[QAAnswer]
-    validation_result: Optional[ValidationResult]
-    tool_results: List[Dict[str, Any]]
-    execution_history: List[TaskStep]
-    final_response: Optional[str]
-    requires_human_review: bool
-    user_id: Optional[int]
-    is_admin: bool
-    correction_attempts: int
-    tool_name: Optional[str]
-    tool_args: Dict[str, Any]
-    tool_synthesized_answer: Optional[str]
+    messages: Annotated[List[BaseMessage], add_messages]  # 对话历史（使用 add_messages 归约器累加）
+    user_query: str                         # 用户原始查询
+    task_type: str                          # 任务类型: simple/retrieval/complex/tool
+    task_subtasks: List[str]                 # 子任务列表
+    current_step: int                       # 当前步骤编号
+    retrieval_result: Optional[RetrievalResult]  # 检索结果
+    qa_answer: Optional[QAAnswer]           # QA生成的回答
+    validation_result: Optional[ValidationResult] # 验证结果
+    tool_results: List[Dict[str, Any]]       # 工具调用结果
+    execution_history: List[TaskStep]       # 执行历史轨迹
+    final_response: Optional[str]           # 最终响应
+    requires_human_review: bool             # 是否需要人工审核
+    user_id: Optional[int]                   # 用户ID
+    is_admin: bool                          # 是否管理员
+    correction_attempts: int                 # 纠错尝试次数
+    tool_name: Optional[str]                # 工具名称
+    tool_args: Dict[str, Any]               # 工具参数
+    tool_synthesized_answer: Optional[str]  # 工具合成后的回答
+
 
 
 def serialize_state(state: AgentState) -> Dict[str, Any]:

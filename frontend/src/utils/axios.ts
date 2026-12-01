@@ -1,5 +1,5 @@
 import axios from 'axios'
-import type { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios'
+import type { AxiosInstance, InternalAxiosRequestConfig, AxiosResponse } from 'axios'
 import { useUserStore } from '@/stores/user'
 
 const service: AxiosInstance = axios.create({
@@ -8,10 +8,9 @@ const service: AxiosInstance = axios.create({
 })
 
 service.interceptors.request.use(
-   (config: AxiosRequestConfig) => {
+   (config: InternalAxiosRequestConfig) => {
       const userStore = useUserStore()
       if (userStore.token) {
-         config.headers = config.headers || {}
          config.headers.Authorization = `Bearer ${userStore.token}`
       }
       return config
@@ -39,7 +38,10 @@ service.interceptors.response.use(
                return Promise.reject(error)
             }
 
-            const response = await service.post('/auth/refresh', { refresh_token: refreshToken })
+            const response = (await service.post('/auth/refresh', { refresh_token: refreshToken })) as unknown as {
+               access_token: string
+               refresh_token: string
+            }
 
             const { access_token, refresh_token } = response
             userStore.setToken(access_token, refresh_token)

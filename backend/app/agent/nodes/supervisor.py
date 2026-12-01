@@ -12,7 +12,6 @@ from app.prompts.loader import prompt_loader
 
 logger = logging.getLogger(__name__)
 
-
 class SupervisorNode(BaseAgentNode):
     def __init__(self, llm, tool_descriptions: str = ""):
         super().__init__()
@@ -27,19 +26,6 @@ class SupervisorNode(BaseAgentNode):
     def classify_task(self, state: AgentState) -> Dict[str, Any]:
         input_data = {"query": state["user_query"]}
         step_id = len(state["execution_history"]) + 1
-
-        # 直接使用顶部导入的 HumanMessage, AIMessage, SystemMessage
-        chat_messages: List[Dict[str, str]] = []
-        if state.get("messages"):
-            for msg in state["messages"]:
-                if isinstance(msg, HumanMessage):
-                    chat_messages.append({"role": "user", "content": msg.content})
-                elif isinstance(msg, AIMessage):
-                    chat_messages.append({"role": "assistant", "content": msg.content})
-                elif isinstance(msg, SystemMessage):
-                    chat_messages.append({"role": "system", "content": msg.content})
-
-        input_data["history"] = chat_messages
 
         try:
             system_prompt, human_prompt = prompt_loader.get_prompt_pair("supervisor", "task_classification")
@@ -56,14 +42,11 @@ class SupervisorNode(BaseAgentNode):
             logger.info(f"[Supervisor] 用户查询: {state['user_query'][:80]}... | 工具数: {self._count_tools()}")
             logger.debug(f"[Supervisor] system_prompt 长度: {len(system_prompt)} chars | human_prompt: {formatted_human_prompt[:200]}")
 
-            # 构建消息列表（直接使用 SystemMessage, HumanMessage, AIMessage）
-            messages = [SystemMessage(content=system_prompt)]
-            for msg in chat_messages[:-1]:
-                if msg["role"] == "user":
-                    messages.append(HumanMessage(content=msg["content"]))
-                elif msg["role"] == "assistant":
-                    messages.append(AIMessage(content=msg["content"]))
-            messages.append(HumanMessage(content=formatted_human_prompt))
+            # Supervisor 只做分类：不需要历史消息，只放 system + 当前 query，减少 token 开销
+            messages = [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=formatted_human_prompt),
+            ]
 
             prompt = ChatPromptTemplate.from_messages(messages)
             chain = prompt | self.llm
@@ -91,7 +74,18 @@ class SupervisorNode(BaseAgentNode):
                     result = self._extract_json_fallback(cleaned, result_content)
 
             task_type = result.get("task_type", "simple")
-            logger.info(f"[Supervisor] 分类结果: task_type={task_type}, tool_name={result.get('tool_name', 'N/A')}")
+            tool_name = result.get("tool_name")
+
+            # 校验模型给出的工具是否真实存在，避免提示词里提到的工具被“幻觉”调用
+            available_tools = self._tool_names()
+            if task_type == "tool" and tool_name not in available_tools:
+                logger.warning(f"[Supervisor] 工具 {tool_name} 不在可用列表中（{len(available_tools)} 个），降级为 simple")
+                task_type = "simple"
+                tool_name = None
+                result["task_type"] = task_type
+                result["tool_name"] = None
+
+            logger.info(f"[Supervisor] 分类结果: task_type={task_type}, tool_name={tool_name or 'N/A'}")
 
             new_step = self._create_step("Supervisor", "completed", input_data, result, step_id)
 
@@ -99,9 +93,8 @@ class SupervisorNode(BaseAgentNode):
                 "task_type": task_type,
                 "task_subtasks": result.get("subtasks", []),
                 "current_step": 1,
-                "tool_name": result.get("tool_name"),
+                "tool_name": tool_name,
                 "tool_args": result.get("tool_args", {}),
-                "messages": [AIMessage(content=f"任务分类: {task_type}")],
                 "execution_history": state["execution_history"] + [new_step]
             }
         except Exception as e:
@@ -115,15 +108,19 @@ class SupervisorNode(BaseAgentNode):
                 "execution_history": state["execution_history"] + [new_step]
             }
 
-    def _count_tools(self) -> int:
-        """统计可用工具数量"""
-        if "[]" in self.tool_descriptions:
-            return 0
+    def _tool_names(self) -> set:
+        """当前实际可用的工具名集合"""
         try:
             tools = json.loads(self.tool_descriptions)
-            return len(tools) if isinstance(tools, list) else 0
-        except:
-            return 0
+            if isinstance(tools, list):
+                return {t.get("name") for t in tools if isinstance(t, dict) and t.get("name")}
+        except Exception:
+            pass
+        return set()
+
+    def _count_tools(self) -> int:
+        """统计可用工具数量"""
+        return len(self._tool_names())
 
     def _extract_json_fallback(self, cleaned: str, original: str) -> Dict[str, Any]:
         """多级 JSON 提取兜底策略"""

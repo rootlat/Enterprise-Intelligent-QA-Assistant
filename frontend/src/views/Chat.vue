@@ -2,7 +2,7 @@
 import { ref, reactive, nextTick, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
-import { askQuestion, type QAResponse, streamQuestion, type SSEMessage } from '@/api/qa'
+import { streamQuestion, type SSEMessage } from '@/api/qa'
 import { logout } from '@/api/auth'
 import {
    getConversationList,
@@ -38,7 +38,22 @@ marked.setOptions({
 
 // Markdown 渲染函数
 function renderMarkdown(content: string): string {
-   const html = marked.parse(content) as string
+   // 修复 LLM 偶发输出孤立 bullet marker 导致的空 <li></li>
+   // 例："交流\n- " → 最后一行 bullet 没内容，marked 会渲染成空列表项
+   // 在 markdown 层面先清理末尾的孤立 bullet
+   let cleaned = content
+   // 1. 清理尾部孤立 bullet（`- `、`-`、`* `、`·`、`•` 后无内容）
+   cleaned = cleaned.replace(/(\n|\r\n)\s*[-*·•]\s*$/gm, '')
+   // 2. 清理表格最后空行（避免多余分隔线）
+   // 3. 清理末尾多余空行
+   cleaned = cleaned.replace(/\n{3,}/g, '\n\n').trim()
+
+   let html = marked.parse(cleaned) as string
+   // 4. marked 渲染后再清理一次空 <li></li>
+   html = html.replace(/<li>\s*<\/li>/gi, '')
+   // 5. 清理空列表（清完空 li 后可能 <ul><ul></ul>）
+   html = html.replace(/<(ul|ol)>\s*<\/(ul|ol)>/gi, '')
+
    return DOMPurify.sanitize(html)
 }
 
@@ -67,6 +82,9 @@ const activeConversationId = ref<string | undefined>(undefined)
 const messagesCache = new Map<string, ChatMessage[]>()
 // 当前正在流式输出的会话 UUID（用于判断是否需要滚动到底部）
 const streamingSessionUuid = ref<string | undefined>(undefined)
+// 流式请求序号：避免上一轮请求的收尾逻辑影响新发起的提问
+let streamSeq = 0
+const activeStreamSeq = ref(0)
 
 let hideTimeout: ReturnType<typeof setTimeout> | null = null
 const MENU_HIDE_DELAY = 200
@@ -220,6 +238,8 @@ async function handleSend() {
    messages.value.push(userMessage)
    message.value = ''
    loading.value = true
+   const currentStream = ++streamSeq
+   activeStreamSeq.value = currentStream
 
    const assistantMessage = reactive<ChatMessage>({
       id: ++messageIdCounter,
@@ -303,6 +323,18 @@ async function handleSend() {
          },
          // onMessage — 不再显示系统消息，仅用于内部状态跟踪
          (event: SSEMessage) => {
+            // 后端回答正文已输出完毕：立即解锁输入框，校验/纠错在后台继续
+            if (event.type === 'answer_complete') {
+               if (activeStreamSeq.value === currentStream) {
+                  loading.value = false
+               }
+               return
+            }
+            // 后端纠错重答：清空当前气泡，避免拼接两段回答
+            if (event.type === 'reset') {
+               assistantMessage.content = ''
+               return
+            }
             if (event.type === 'error' && event.message) {
                console.error('[SSE Error]', event.message)
             }
@@ -322,8 +354,11 @@ async function handleSend() {
    } finally {
       assistantMessage._streaming = false
       assistantMessage.loading = false
-      loading.value = false
-      streamingSessionUuid.value = undefined
+      // 只有最新一轮请求才能重置全局输入状态，避免旧请求收尾影响新提问
+      if (activeStreamSeq.value === currentStream) {
+         loading.value = false
+         streamingSessionUuid.value = undefined
+      }
       await nextTick()
       if (activeConversationId.value === currentSessionUuid) {
          scrollToBottom()
@@ -331,35 +366,8 @@ async function handleSend() {
    }
 }
 
-function formatResponse(data: QAResponse): string {
-   if (!data) return ''
 
-   // 优先使用 final_response
-   if (data.final_response) {
-      return data.final_response
-   }
 
-   // 其次使用 qa_answer
-   if (data.qa_answer) {
-      return typeof data.qa_answer === 'string'
-         ? data.qa_answer
-         : JSON.stringify(data.qa_answer, null, 2)
-   }
-
-   // 最后使用 answer 或 response 字段（向后兼容）
-   const answer = (data as any).answer || (data as any).response || (data as any).result
-   if (answer) {
-      if (typeof answer === 'string') return answer
-      if (typeof answer === 'object') return JSON.stringify(answer, null, 2)
-   }
-
-   // 如果有执行历史，显示简要信息
-   if (data.execution_history && data.execution_history.length > 0) {
-      return `已执行 ${data.execution_history.length} 个处理步骤，但未生成最终回答。`
-   }
-
-   return JSON.stringify(data, null, 2)
-}
 
 function scrollToBottom() {
    const container = document.querySelector('.chat-container')

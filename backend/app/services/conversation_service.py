@@ -23,36 +23,79 @@ class ConversationService:
     def _extract_title(self, content: str) -> str:
         return content[:50].strip() + "..." if len(content) > 50 else content.strip()
 
-    def _generate_summary(self, messages: List[Dict[str, str]]) -> Optional[str]:
-        if len(messages) < 3:
+    def _summary_cache_key(self, session_uuid: str) -> str:
+        return f"conversation_summary:{session_uuid}"
+
+    def _get_summary_state(self, session_uuid: str) -> Dict[str, Any]:
+        try:
+            data = redis_client.get(self._summary_cache_key(session_uuid))
+            if data:
+                state = json.loads(data)
+                if state.get("summary"):
+                    return state
+        except Exception:
+            pass
+        return {}
+
+    def _cache_summary_state(self, session_uuid: str, summary: str, up_to_id: int) -> None:
+        try:
+            redis_client.setex(
+                self._summary_cache_key(session_uuid),
+                self.SESSION_CACHE_TTL,
+                json.dumps(
+                    {"summary": summary, "up_to_id": int(up_to_id)},
+                    ensure_ascii=False,
+                ),
+            )
+        except Exception:
+            pass
+
+    def _generate_summary(
+        self,
+        messages: List[Dict[str, str]],
+        previous_summary: Optional[str] = None,
+    ) -> Optional[str]:
+        if len(messages) < 1 and previous_summary:
+            return previous_summary
+        if len(messages) < 3 and not previous_summary:
             return None
 
         from langchain_core.prompts import ChatPromptTemplate
 
         try:
             from app.services.qa_service import qa_service
-            llm = qa_service._init_llm()
+            llm = qa_service._init_fast_llm()
         except Exception:
             from langchain_openai import ChatOpenAI
             llm = ChatOpenAI(
-                model=os.getenv('LLM_MODEL_NAME', 'qwen-max'),
+                model=os.getenv('FAST_LLM_MODEL_NAME', 'qwen-flash'),
                 api_key=os.getenv('LLM_API_KEY', ''),
                 base_url=os.getenv('LLM_API_BASE_URL', '') or None,
                 temperature=0.3,
-                max_tokens=200,
+                max_tokens=int(os.getenv('FAST_LLM_MAX_TOKENS', '512')),
                 timeout=30
             )
 
         messages_text = "\n".join([f"{m['role']}: {m['content']}" for m in messages])
 
         prompt = ChatPromptTemplate.from_messages([
-            ("system", "你是一个对话摘要助手。请将以下对话内容压缩成一段简洁的摘要，保留关键信息和上下文。"),
-            ("human", messages_text)
+            (
+                "system",
+                "你是对话摘要助手。将已有摘要和新增对话合并为一段简洁摘要，"
+                "保留用户身份、目标、关键结论和仍未解决的问题，不要虚构信息。",
+            ),
+            (
+                "human",
+                "已有摘要:\n{previous_summary}\n\n新增对话:\n{messages_text}",
+            ),
         ])
 
         chain = prompt | llm
         try:
-            response = chain.invoke({})
+            response = chain.invoke({
+                "previous_summary": previous_summary or "（无）",
+                "messages_text": messages_text or "（无）",
+            })
             return response.content
         except Exception:
             return None
@@ -149,14 +192,23 @@ class ConversationService:
         if not session:
             return []
 
+        # 先尝试 Redis 缓存（读写分离：写走 add_message 时已缓存）
+        cached = self._get_cached_messages(session_uuid)
+        if cached and len(cached) > offset:
+            # 切片返回，保持 DB 顺序语义
+            result = cached[offset: offset + limit]
+            return result
+
+        # 缓存未命中 → 查 DB
         messages = db.query(Message).filter(
             Message.session_id == session.id
-        ).order_by(Message.created_at.asc()).offset(offset).limit(limit).all()
-
-        all_messages = db.query(Message).filter(
-            Message.session_id == session.id
         ).order_by(Message.created_at.asc()).all()
-        self._cache_messages(session_uuid, all_messages)
+
+        # 写回 Redis（全量缓存，下次 get_messages 直接命中）
+        self._cache_messages(session_uuid, messages)
+
+        if offset or limit < len(messages):
+            messages = messages[offset: offset + limit]
         return messages
 
     def get_context_window(self, db: DbSession, session_uuid: str, user_id: int) -> List[Dict[str, str]]:
@@ -171,14 +223,37 @@ class ConversationService:
 
         context = []
         if len(old_messages) >= self.SUMMARY_THRESHOLD:
-            summary = self._generate_summary([{"role": m.role.value, "content": m.content} for m in old_messages])
+            state = self._get_summary_state(session_uuid)
+            previous_summary = state.get("summary")
+            previous_up_to_id = int(state.get("up_to_id", 0))
+            new_old_messages = [
+                message for message in old_messages
+                if int(message.id or 0) > previous_up_to_id
+            ]
+
+            if previous_summary and not new_old_messages:
+                summary = previous_summary
+            else:
+                summary = self._generate_summary(
+                    [
+                        {"role": message.role.value, "content": message.content}
+                        for message in new_old_messages
+                    ],
+                    previous_summary=previous_summary,
+                )
             if summary:
+                self._cache_summary_state(
+                    session_uuid,
+                    summary,
+                    int(old_messages[-1].id or 0),
+                )
                 context = [{"role": "system", "content": f"以下是对话摘要：{summary}"}]
             else:
-                # 摘要生成失败，使用回退策略：取前几条消息的简要内容
-                fallback_summary = "\n".join([
-                    f"{m.role.value}: {m.content[:150]}{'...' if len(m.content) > 150 else ''}"
-                    for m in old_messages[:3]
+                fallback_messages = new_old_messages or old_messages[:3]
+                fallback_summary = (previous_summary + "\n" if previous_summary else "") + "\n".join([
+                    f"{message.role.value}: {message.content[:150]}"
+                    f"{'...' if len(message.content) > 150 else ''}"
+                    for message in fallback_messages[:3]
                 ])
                 context = [{"role": "system", "content": f"以下是对话摘要：{fallback_summary}"}]
 
@@ -236,6 +311,7 @@ class ConversationService:
         try:
             redis_client.delete(f"session:{session_uuid}")
             redis_client.delete(f"messages:{session_uuid}")
+            redis_client.delete(self._summary_cache_key(session_uuid))
         except Exception:
             pass
 

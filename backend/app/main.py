@@ -1,12 +1,14 @@
 import asyncio
 import json
 import os
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.utils.logger import logger
 
 from app.core.database import engine, Base, SessionLocal
+from app.core.migrations import run_migrations
 from app.models.user import UserRole, User
 # 显式导入所有模型，确保 Base.metadata.create_all 能创建全部表（含外键依赖）
 from app.models.category import Category  # noqa: F401
@@ -24,18 +26,73 @@ if os.getenv('LANGSMITH_TRACING_ENABLED', 'false').lower() == 'true' and os.gete
     import langsmith
     langsmith.debug = True
 
+def _check_tcp(host: str, port: int, timeout: float = 2.0) -> bool:
+    """轻量 TCP 连通性检查，避免为探活加载 pymilvus 等重型依赖。"""
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _check_external_services():
+    """启动时检查外部依赖。
+
+    默认只告警不阻断启动；设置 STRICT_STARTUP_CHECK=true 后，
+    Milvus 不可用会直接抛异常让应用启动失败（fail-fast）。
+    """
+    strict = os.getenv('STRICT_STARTUP_CHECK', 'false').lower() == 'true'
+
+    milvus_host = os.getenv('MILVUS_HOST', '127.0.0.1')
+    milvus_port = int(os.getenv('MILVUS_PORT', '19530'))
+    if _check_tcp(milvus_host, milvus_port):
+        logger.info(f"✅ Milvus 可用（{milvus_host}:{milvus_port}）")
+    else:
+        message = (
+            f"Milvus 未启动（{milvus_host}:{milvus_port}）：知识库检索与文档导入将不可用。"
+            "请先启动 Docker 中的 milvus-standalone 容器，再重启后端。"
+        )
+        if strict:
+            raise RuntimeError(f"启动检查失败：{message}")
+        logger.warning(f"⚠️ {message}")
+
+    redis_host = os.getenv('REDIS_HOST', '127.0.0.1')
+    redis_port = int(os.getenv('REDIS_PORT', '6379'))
+    if _check_tcp(redis_host, redis_port, timeout=1.0):
+        logger.info(f"✅ Redis 可用（{redis_host}:{redis_port}）")
+    else:
+        # Redis 有降级逻辑，strict 模式下也不阻断启动
+        logger.warning(f"⚠️ Redis 未启动（{redis_host}:{redis_port}）：会话缓存将自动降级。")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await startup_event()
+    try:
+        yield
+    finally:
+        await shutdown_event()
+
+
 app = FastAPI(
     title=os.getenv('APP_TITLE', 'Enterprise Intelligent Q&A Assistant'),
     description=os.getenv('APP_DESCRIPTION', 'API for enterprise document question answering system'),
     version=os.getenv('APP_VERSION', '0.1.0'),
     docs_url="/docs",
-    redoc_url="/redoc"
+    redoc_url="/redoc",
+    lifespan=lifespan,
 )
+
+# 允许配置具体来源；仅在非通配来源时启用 credentials（浏览器规范不允许 "*" + credentials）
+cors_origins = json.loads(os.getenv('CORS_ORIGINS', '["http://localhost:5173"]'))
+allow_all_origins = "*" in cors_origins
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=json.loads(os.getenv('CORS_ORIGINS', '["*"]')),
-    allow_credentials=True,
+    allow_origins=cors_origins,
+    allow_credentials=not allow_all_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -51,88 +108,99 @@ mcp_manager = None
 async def import_default_documents_background():
     """后台异步导入预设文档"""
     logger.info("[TASK] Importing default documents...")
-    try:
+
+    def _import_documents():
         with SessionLocal() as db:
-            import_result = qa_service.import_default_documents(db=db)
-            if import_result.get("status") == "success":
-                logger.info("[OK] Preset documents imported")
-                logger.info(f"   total_files: {import_result.get('total_files_found', 0)}")
-                logger.info(f"   imported: {import_result.get('total_files_imported', 0)}")
-                logger.info(f"   nodes: {import_result.get('total_nodes', 0)}")
-            elif import_result.get("status") == "info":
-                logger.info(f"ℹ️ {import_result.get('message', '无预设文档需要导入')}")
-            else:
-                logger.warning(f"⚠️ 预设文档导入失败: {import_result.get('message', '未知错误')}")
+            return qa_service.import_default_documents(db=db)
+
+    try:
+        import_result = await asyncio.to_thread(_import_documents)
+        if import_result.get("status") == "success":
+            logger.info("[OK] Preset documents imported")
+            logger.info(f"   total_files: {import_result.get('total_files_found', 0)}")
+            logger.info(f"   imported: {import_result.get('total_files_imported', 0)}")
+            logger.info(f"   nodes: {import_result.get('total_nodes', 0)}")
+        elif import_result.get("status") == "info":
+            logger.info(f"ℹ️ {import_result.get('message', '无预设文档需要导入')}")
+        else:
+            logger.warning(f"⚠️ 预设文档导入失败: {import_result.get('message', '未知错误')}")
     except Exception as e:
         logger.warning(f"⚠️ 预设文档导入跳过（向量库未启动）: {str(e)}")
 
 
-@app.on_event("startup")
-async def startup_event():
-    global mcp_manager
+async def prewarm_index_on_startup():
+    """在应用开始接收请求前完成 Embedding、Milvus 和 BM25 初始化。"""
+    try:
+        result = await asyncio.to_thread(qa_service.prewarm_index)
+        if result.get("docstore_nodes", 0) == 0:
+            logger.warning("⚠️ BM25 docstore 为空，请检查知识库文档是否已成功索引")
+    except Exception as e:
+        message = f"知识库索引启动预热失败: {e}"
+        if os.getenv("STRICT_STARTUP_CHECK", "false").lower() == "true":
+            raise RuntimeError(message) from e
+        logger.warning(f"⚠️ {message}；服务将继续启动，首次检索时重试")
 
+
+async def _init_mcp_in_background():
+    """后台初始化 MCP 客户端，避免 npx/子进程启动阻塞服务启动。"""
+    global mcp_manager
+    try:
+        from app.mcp.client import MCPManager
+
+        manager = MCPManager()
+        await manager.initialize()
+        mcp_manager = manager
+        # 注入后 qa_service 会重建工作流，使工具在下一次请求生效
+        qa_service.set_mcp_manager(manager)
+    except Exception as e:
+        logger.error(f"MCP 初始化失败（不影响主服务）: {e}")
+
+
+def _log_model_config():
+    """启动时输出所用模型及其职责，便于确认当前配置。"""
+    logger.info("模型配置：")
+    logger.info(
+        f"  - 普通回答模型：{os.getenv('LLM_MODEL_NAME', 'qwen-plus')}"
+        f"（temperature={os.getenv('LLM_TEMPERATURE', '0.1')}, max_tokens={os.getenv('LLM_MAX_TOKENS', '1024')}）"
+    )
+    logger.info(
+        f"  - 复杂问题模型：{os.getenv('COMPLEX_LLM_MODEL_NAME', 'qwen3.8-max')}"
+        f"（max_tokens={os.getenv('COMPLEX_LLM_MAX_TOKENS', '2048')}）"
+    )
+    logger.info(
+        f"  - 快模型（意图分类 / 答案校验 / 纠错 / 工具结果合成）：{os.getenv('FAST_LLM_MODEL_NAME', 'qwen-flash')}"
+    )
+    logger.info(f"  - Embedding（文档与查询向量化）：{os.getenv('EMBEDDING_MODEL_NAME', 'text-embedding-v4')}")
+    reranker_enabled = os.getenv('ENABLE_RERANKER', 'false').lower() == 'true'
+    logger.info(
+        f"  - Reranker（检索结果重排，{'已启用' if reranker_enabled else '已关闭'}）："
+        f"{os.getenv('RERANKER_MODEL_NAME', 'BAAI/bge-reranker-base')}"
+    )
+
+
+async def _run_startup_background_tasks(enable_mcp: bool):
+    """并发执行后台初始化（MCP 与预设文档），全部结束后再输出启动完成提示。"""
+    tasks = [asyncio.create_task(import_default_documents_background())]
+    if enable_mcp:
+        tasks.append(asyncio.create_task(_init_mcp_in_background()))
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, Exception):
+            logger.warning(f"后台初始化任务异常: {result}")
+
+    _log_model_config()
+    logger.info("系统启动完成！")
+
+
+async def startup_event():
     Base.metadata.create_all(bind=engine)
 
-    # 数据库迁移：为 documents 表新增 is_enabled 列（已有列时跳过）
-    try:
-        from sqlalchemy import text
-        with engine.connect() as conn:
-            conn.execute(text("ALTER TABLE documents ADD COLUMN is_enabled BOOLEAN NOT NULL DEFAULT TRUE"))
-            conn.commit()
-            logger.info("✅ 数据库迁移：documents 表新增 is_enabled 列")
-    except Exception as e:
-        if "Duplicate column" in str(e) or "already exists" in str(e):
-            pass  # 列已存在，正常
-        else:
-            logger.warning(f"⚠️ 数据库迁移检查失败: {e}")
+    # 外部依赖探活：Milvus / Redis 未启动时在启动日志里明确告警，而不是等第一次提问才报错
+    _check_external_services()
 
-    # 数据库迁移：为 documents 表新增 category_id 列，并将旧 category 字符串迁移到 categories 表
-    try:
-        from sqlalchemy import text
-        from app.models.category import Category
-        from app.models.document import Document
-
-        with engine.connect() as conn:
-            # 检查 category_id 列是否存在，不存在则新增
-            try:
-                conn.execute(text("ALTER TABLE documents ADD COLUMN category_id INT NULL"))
-                conn.execute(text("CREATE INDEX ix_documents_category_id ON documents(category_id)"))
-                conn.commit()
-                logger.info("✅ 数据库迁移：documents 表新增 category_id 列")
-            except Exception as e:
-                if "Duplicate column" in str(e) or "already exists" in str(e) or "Duplicate key" in str(e):
-                    pass  # 列已存在，正常
-                else:
-                    raise
-
-        # 将旧的 category 字符串数据迁移到新的 categories 表（若旧列仍存在）
-        with SessionLocal() as db:
-            # 检查 documents 表是否还有旧的 category 字符串列
-            try:
-                rows = db.execute(text("SELECT DISTINCT category FROM documents WHERE category IS NOT NULL AND category != ''")).fetchall()
-            except Exception:
-                rows = []  # 旧列已删除
-
-            if rows:
-                from app.crud.category_crud import get_or_create_category
-                for (cat_name,) in rows:
-                    try:
-                        category = get_or_create_category(db, name=cat_name, owner_id=None, is_global=True)
-                        # 更新该分类下所有文档的 category_id
-                        db.execute(
-                            text("UPDATE documents SET category_id = :cid WHERE category = :cname"),
-                            {"cid": category.id, "cname": cat_name}
-                        )
-                        db.commit()
-                        logger.info(f"✅ 迁移分类「{cat_name}」 -> category_id={category.id}")
-                    except Exception as e:
-                        logger.warning(f"⚠️ 迁移分类「{cat_name}」失败: {e}")
-
-                # 迁移完成后删除旧的 category 列（可选，保留也无害）
-                # 为安全起见，这里不删除旧列，仅停止使用
-                logger.info("✅ 旧 category 字符串数据迁移完成（旧列保留但不再使用）")
-    except Exception as e:
-        logger.warning(f"⚠️ category_id 迁移失败: {e}")
+    # 版本化迁移适用于 MySQL（以及测试用 SQLite）。
+    run_migrations(engine)
 
     with SessionLocal() as db:
         admin_exists = db.query(User).filter(User.username == "admin").first()
@@ -151,35 +219,22 @@ async def startup_event():
             db.commit()
             logger.info(f"✅ 默认管理员已创建 (用户名: {admin_user}) — 请尽快修改密码！")
         else:
-            logger.info("ℹ️管理员已存在，跳过创建")
+            logger.debug("管理员已存在，跳过创建")
 
-    # 初始化 MCP 客户端（由 MultiServerMCPClient 自动启动 MCP 服务子进程）
-    if os.getenv('ENABLE_MCP_AUTO_START', 'true').lower() == 'true':
-        try:
-            from app.mcp.client import MCPManager
-            logger.info("Starting MCP client initialization...")
-            try:
-                mcp_manager = MCPManager()
-                await mcp_manager.initialize()
-            except Exception as e:
-                import traceback
-                logger.error(f"MCP 初始化失败: {e}\n{traceback.format_exc()}")
-                # 不要 raise，避免阻止服务启动
-            tools = mcp_manager.get_tools()
-            logger.info(f"MCP client initialized successfully, loaded {len(tools)} tools")
-            for tool in tools:
-                logger.info(f"   - {tool.name}: {tool.description}")
-            # Inject MCPManager into qa_service
-            qa_service.set_mcp_manager(mcp_manager)
-        except Exception as e:
-            logger.error(f"Failed to initialize MCP client: {e}")
+    # MCP 客户端改为后台初始化：npx 拉取/启动子进程较慢，不应阻塞服务启动
+    enable_mcp = os.getenv('ENABLE_MCP_AUTO_START', 'true').lower() == 'true'
+    if enable_mcp and not qa_service.begin_mcp_initialization():
+        enable_mcp = False
 
-    # 启动后台任务导入预设文档
-    asyncio.create_task(import_default_documents_background())
-    logger.info("✅ 服务启动完成")
+    # 预热放在 lifespan startup 内：预热完成后应用才开始接收请求，避免首个检索
+    # 请求同时触发第二次 IndexManager 初始化。
+    if os.getenv("PREWARM_INDEX_ON_STARTUP", "true").lower() == "true":
+        await prewarm_index_on_startup()
+
+    # 后台任务（MCP + 预设文档）全部完成后才提示“系统启动完成”
+    asyncio.create_task(_run_startup_background_tasks(enable_mcp))
 
 
-@app.on_event("shutdown")
 async def shutdown_event():
     # 清理 QAService 中的 MCP 客户端连接
     try:

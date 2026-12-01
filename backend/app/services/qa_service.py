@@ -1,11 +1,11 @@
 import os
+import threading
+import time
 from typing import Optional, Dict, Any, List
 
 from sqlalchemy.orm import Session
 
 from app.models.conversation import MessageRole
-from app.retrieval.index_manager import IndexManager
-from app.mcp.client import MCPManager
 from app.services.conversation_service import conversation_service
 from app.utils.logger import logger
 
@@ -14,9 +14,12 @@ class QAService:
     def __init__(self):
         self._index_manager = None
         self._llm = None
+        self._complex_llm = None
+        self._fast_llm = None
         self._mcp_client = None
         self._workflow_app = None
         self._mcp_init_attempted = False  # 防止重复初始化
+        self._index_init_lock = threading.Lock()
 
     def set_mcp_manager(self, mcp_manager):
         """注入外部初始化的 MCPManager（由 main.py 启动时调用）"""
@@ -24,24 +27,102 @@ class QAService:
         self._mcp_init_attempted = True  # 标记已尝试初始化
         self._workflow_app = None  # 重置工作流，下次会重新创建
 
+    def begin_mcp_initialization(self) -> bool:
+        """由 main.py 接管 MCP 初始化：标记已接管，避免请求线程重复初始化。
+
+        返回 True 表示本次调用成功接管，需要执行实际初始化。
+        """
+        if self._mcp_init_attempted or self._mcp_client is not None:
+            return False
+        self._mcp_init_attempted = True
+        return True
+
     def _init_index_manager(self):
-        if self._index_manager is None:
-            self._index_manager = IndexManager()
+        if self._index_manager is not None:
+            return self._index_manager
+
+        # 启动预热与首个请求可能并发，锁保证只加载一次 BM25/Embedding/Milvus。
+        with self._index_init_lock:
+            if self._index_manager is not None:
+                return self._index_manager
+
+            # 延迟导入：llama-index / pymilvus 等重型依赖按需加载。
+            from app.retrieval.index_manager import IndexManager
+
+            try:
+                self._index_manager = IndexManager()
+            except Exception as e:
+                msg = str(e)
+                if "Milvus" in msg or "19530" in msg or "Fail connecting" in msg:
+                    raise RuntimeError(
+                        "知识库服务暂不可用：无法连接 Milvus，请先启动 milvus-standalone 容器后重试"
+                    ) from e
+                raise
         return self._index_manager
+
+    def prewarm_index(self) -> Dict[str, Any]:
+        """初始化 Milvus、Embedding 与 BM25 docstore，供启动预热使用。"""
+        started_at = time.perf_counter()
+        logger.info("[Startup] 开始预热知识库索引...")
+        index_manager = self._init_index_manager()
+        elapsed = time.perf_counter() - started_at
+        docstore_size = len(getattr(getattr(index_manager.index, "docstore", None), "docs", {}) or {})
+        logger.info(
+            f"[Startup] 知识库索引预热完成，BM25 节点 {docstore_size} 个，耗时 {elapsed:.2f}s"
+        )
+        return {
+            "status": "success",
+            "docstore_nodes": docstore_size,
+            "elapsed_seconds": round(elapsed, 2),
+        }
 
     def _init_llm(self):
         if self._llm is None:
             from langchain_openai import ChatOpenAI
             self._llm = ChatOpenAI(
-                model=os.getenv('LLM_MODEL_NAME', 'qwen-max'),
+                model=os.getenv('LLM_MODEL_NAME', 'qwen-plus'),
                 api_key=os.getenv('LLM_API_KEY', ''),
                 base_url=os.getenv('LLM_API_BASE_URL', '') or None,
                 temperature=float(os.getenv('LLM_TEMPERATURE', '0.1')),
-                max_tokens=int(os.getenv('LLM_MAX_TOKENS', '4096')),
+                max_tokens=int(os.getenv('LLM_MAX_TOKENS', '1024')),
                 timeout=int(os.getenv('LLM_TIMEOUT', '120')),
                 streaming=True
             )
         return self._llm
+
+    def _init_complex_llm(self):
+        """复杂问题专用模型；普通问答不会加载或调用该模型。"""
+        if self._complex_llm is None:
+            from langchain_openai import ChatOpenAI
+            self._complex_llm = ChatOpenAI(
+                model=os.getenv('COMPLEX_LLM_MODEL_NAME', 'qwen3.8-max'),
+                api_key=os.getenv('LLM_API_KEY', ''),
+                base_url=os.getenv('LLM_API_BASE_URL', '') or None,
+                temperature=float(os.getenv('LLM_TEMPERATURE', '0.1')),
+                max_tokens=int(os.getenv('COMPLEX_LLM_MAX_TOKENS', '2048')),
+                timeout=int(os.getenv('COMPLEX_LLM_TIMEOUT', os.getenv('LLM_TIMEOUT', '120'))),
+                streaming=True,
+            )
+        return self._complex_llm
+
+    def _init_fast_llm(self):
+        """辅助节点（分类/校验/纠错/工具结果合成）使用的快模型。
+
+        这些节点只输出简短 JSON 或一两段话，不需要 max 级别模型；
+        用快模型可显著降低首字等待时间。
+        """
+        if self._fast_llm is None:
+            from langchain_openai import ChatOpenAI
+            self._fast_llm = ChatOpenAI(
+                model=os.getenv('FAST_LLM_MODEL_NAME', 'qwen-flash'),
+                api_key=os.getenv('LLM_API_KEY', ''),
+                base_url=os.getenv('LLM_API_BASE_URL', '') or None,
+                temperature=0.1,
+                max_tokens=int(os.getenv('FAST_LLM_MAX_TOKENS', '1024')),
+                timeout=int(os.getenv('FAST_LLM_TIMEOUT', '60')),
+                streaming=False
+            )
+        return self._fast_llm
 
     def _init_mcp_client(self):
         """初始化 MCP 客户端（懒加载，如果 main.py 已注入则跳过）"""
@@ -72,16 +153,20 @@ class QAService:
     def _get_workflow_app(self):
         if self._workflow_app is None:
             from app.agent.workflow import create_workflow
+            # IndexManager 改为真正的懒加载：只传 lambda，chat/simple 路径不会触发 Milvus 连接
+            # 只有 retriever 节点被实际调用时才初始化
             self._workflow_app = create_workflow(
                 self._init_llm(),
-                self._init_index_manager(),
-                self._init_mcp_client()
+                lambda: self._init_index_manager(),
+                self._init_mcp_client(),
+                fast_llm=self._init_fast_llm(),
+                complex_llm=self._init_complex_llm(),
             )
         return self._workflow_app
 
-    def ask_question(self, query: str, session_uuid: Optional[str] = None,
-                     user_id: Optional[int] = None, is_admin: bool = False,
-                     db: Optional[Session] = None) -> Dict[str, Any]:
+    async def ask_question(self, query: str, session_uuid: Optional[str] = None,
+                           user_id: Optional[int] = None, is_admin: bool = False,
+                           db: Optional[Session] = None) -> Dict[str, Any]:
         try:
             logger.info(f"处理问题：{query[:50]}... (用户 ID: {user_id})")
             
@@ -100,8 +185,14 @@ class QAService:
 
             app = self._get_workflow_app()
             from app.agent.workflow import execute_workflow
-            result = execute_workflow(app, query, session_uuid, user_id=user_id, is_admin=is_admin,
-                                     context_messages=context_messages)
+            result = await execute_workflow(
+                app,
+                query,
+                session_uuid,
+                user_id=user_id,
+                is_admin=is_admin,
+                context_messages=context_messages,
+            )
             logger.debug(f"工作流执行结果类型：{type(result)}")
 
             # 检查结果是否为 None
@@ -135,13 +226,15 @@ class QAService:
             }
 
     def build_index(self, document_path: Optional[str] = None,
-                    owner_id: Optional[int] = None, is_global: bool = False) -> Dict[str, Any]:
+                    owner_id: Optional[int] = None, is_global: bool = False,
+                    db: Optional[Session] = None) -> Dict[str, Any]:
         try:
             index_manager = self._init_index_manager()
             result = index_manager.build_index(
                 document_path=document_path,
                 owner_id=owner_id,
-                is_global=is_global
+                is_global=is_global,
+                db=db,
             )
             return result
         except Exception as e:
@@ -184,10 +277,54 @@ class QAService:
         except Exception as e:
             raise Exception(f"索引重建失败: {str(e)}")
 
-    def delete_user_documents(self, user_id: int) -> Dict[str, Any]:
+    def delete_user_documents(self, user_id: int, db: Optional[Session] = None) -> Dict[str, Any]:
         try:
             index_manager = self._init_index_manager()
-            result = index_manager.delete_user_documents(user_id)
+            index_result = index_manager.delete_user_documents(user_id)
+            if index_result.get("status") != "success":
+                return index_result
+
+            if db is None:
+                return {
+                    **index_result,
+                    "documents_deleted": 0,
+                    "files_deleted": 0,
+                }
+
+            from app.crud.document_crud import delete_document
+            from app.models.document import Document
+            from app.utils.file_utils import delete_file
+
+            documents = db.query(Document).filter(
+                Document.owner_id == user_id,
+                Document.is_global == False,
+            ).all()
+            files_deleted = 0
+            documents_deleted = 0
+            failed = []
+            for document in documents:
+                file_path = document.file_path
+                file_existed = os.path.exists(file_path)
+                if file_existed and not delete_file(file_path):
+                    failed.append(file_path)
+                    continue
+                if file_existed:
+                    files_deleted += 1
+                delete_document(db, document.id)
+                documents_deleted += 1
+
+            result = {
+                **index_result,
+                "files_deleted": files_deleted,
+                "documents_deleted": documents_deleted,
+            }
+            if failed:
+                return {
+                    **result,
+                    "status": "error",
+                    "message": f"索引已清理，但 {len(failed)} 个本地文件删除失败",
+                    "failed_files": failed,
+                }
             return result
         except Exception as e:
             raise Exception(f"删除用户文档失败: {str(e)}")

@@ -1,11 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException, Body
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.dependencies.auth import get_current_user, get_current_admin_user
-from app.models.response import Token, UserCreate, UserUpdate, UserResponse, MessageResponse
-from app.models.user import User
+from app.models.response import Token, RefreshTokenRequest, UserResponse, MessageResponse
+from app.models.user import User, UserCreate, UserUpdate
 from app.services.auth_service import (
     login_user,
     refresh_user_token,
@@ -34,8 +34,8 @@ def login(
 
 
 @router.post("/refresh", response_model=Token)
-def refresh(refresh_token: str = Body(...), db: Session = Depends(get_db)):
-    return refresh_user_token(db, refresh_token)
+def refresh(request: RefreshTokenRequest, db: Session = Depends(get_db)):
+    return refresh_user_token(db, request.refresh_token)
 
 
 @router.post("/logout", response_model=MessageResponse)
