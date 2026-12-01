@@ -8,13 +8,16 @@ Enterprise Intelligent Q&A Assistant —— 基于 RAG（检索增强生成）�
 
 ### 核心特性
 
-- **RAG 检索增强生成**: 混合检索（向量检索 + BM25 关键词检索）+ Reranker 重排序
-- **LangGraph 工作流**: 多节点协作（任务分类 → 检索 → 生成 → 验证 → 修正 → 合成）
+- **RAG 检索增强生成**: 向量检索 + BM25 关键词检索 + 加权 RRF 融合，可选 Reranker 重排
+- **LangGraph 工作流**: chat / simple / retrieval / complex / tool 多路径协作
+- **模型分级**: 普通问题使用 `qwen-plus`，复杂问题使用 `qwen3.8-max`，辅助任务使用 `qwen-flash`
 - **MCP 工具调用**: 支持 Model Context Protocol，可扩展外部工具（如地图查询、时间查询等）
-- **流式输出**: SSE (Server-Sent Events) 实现 token 级别的打字机效果
+- **流式输出**: SSE Token 流式返回，工作流只执行一次，最终状态可复用
+- **启动预热**: 启动阶段初始化 Embedding、Milvus 和 BM25，避免首次检索冷加载
 - **权限管理**: JWT 认证 + RBAC 角色控制（普通用户 / 管理员）
-- **文档管理**: 支持 PDF / Word / TXT / Markdown 上传，自动切分与索引
+- **文档生命周期**: 支持增量导入、幂等重建、Milvus/BM25/文件/MySQL 同步清理
 - **多用户隔离**: 用户文档权限隔离，管理员可管理所有文档
+- **会话记忆**: Redis 消息缓存 + 快模型增量摘要
 
 ## 技术栈
 
@@ -32,7 +35,7 @@ Enterprise Intelligent Q&A Assistant —— 基于 RAG（检索增强生成）�
 | LLM | 阿里云通义千问 (DashScope) |
 | 模型分级 | `qwen-plus`（普通回答）、`qwen3.8-max`（复杂问题）、`qwen-flash`（分类/验证/摘要） |
 | 嵌入模型 | text-embedding-v4 (DashScope) |
-| 重排序模型 | cross-encoder/ms-marco-MiniLM-L-6-v2 |
+| 重排序模型 | 可选 `BAAI/bge-reranker-base`，默认关闭 |
 | 工具协议 | MCP (Model Context Protocol) |
 
 ### 前端
@@ -51,27 +54,34 @@ Enterprise Intelligent Q&A Assistant —— 基于 RAG（检索增强生成）�
 
 ## 系统架构
 
-```
-用户提问 → Supervisor(任务分类) → ┌─ Retriever(检索) → QAAgent(生成) → Validator(验证) → Corrector(修正) ┐
-                                  └─ ToolAgent(工具调用) → ToolSynthesizer(工具合成)                    ┘
-                                                                                                       ↓
-                                                                                              Synthesizer(最终合成)
-                                                                                                       ↓
-                                                                                              流式输出给用户
+```text
+用户提问
+  ↓
+Supervisor（任务分类）
+  ├─ chat / simple ───────────────→ QAAgent ───────────────→ Synthesizer
+  ├─ retrieval / complex ─────────→ Retriever → QAAgent
+  │                                              ↓
+  │                                Validator ─┬─→ Synthesizer
+  │                                           └─→ Corrector → Validator
+  └─ tool ────────────────────────→ ToolAgent → ToolSynthesizer
+                                                     ↓
+                                                Synthesizer
+                                                     ↓
+                                                SSE 输出
 ```
 
 ### 工作流节点说明
 
 | 节点 | 职责 |
 |------|------|
-| Supervisor | 分析用户问题，分类任务类型（简单检索 / 复杂检索 / 工具调用） |
-| Retriever | 混合检索（向量 + BM25），权限过滤，Reranker 重排序 |
-| QAAgent | 基于检索结果生成回答 |
-| Validator | 验证回答质量，判断是否需要修正 |
-| Corrector | 修正不合格的回答（最多 3 次重试） |
+| Supervisor | 分类为 `chat/simple/retrieval/complex/tool` |
+| Retriever | 向量 + BM25 混合检索、权限过滤、可选重排 |
+| QAAgent | 基于上下文生成回答；普通问题使用 `qwen-plus`，复杂问题使用 `qwen3.8-max` |
+| Validator | 验证回答依据和置信度；chat/simple 不验证 |
+| Corrector | 修正不合格回答，默认最多 2 次，由 `MAX_CORRECTION_ATTEMPTS` 控制 |
 | ToolAgent | 调用 MCP 工具获取外部信息 |
 | ToolSynthesizer | 合成工具调用结果 |
-| Synthesizer | 最终答案合成与格式化输出 |
+| Synthesizer | 从最终状态提取答案，不重复调用回答模型 |
 
 ## 快速开始
 
@@ -119,6 +129,10 @@ copy .env.example .env
 | `MYSQL_PASSWORD` | MySQL 数据库密码 |
 | `JWT_SECRET_KEY` | JWT 签名密钥（请生成随机字符串） |
 | `ADMIN_PASSWORD` | 默认管理员密码（首次启动自动创建） |
+| `LLM_MODEL_NAME` | 普通回答模型，默认 `qwen-plus` |
+| `COMPLEX_LLM_MODEL_NAME` | 复杂问题模型，默认 `qwen3.8-max` |
+| `FAST_LLM_MODEL_NAME` | 分类、验证、纠错、摘要快模型，默认 `qwen-flash` |
+| `PREWARM_INDEX_ON_STARTUP` | 是否在启动阶段预热索引和 BM25，默认 `true` |
 
 ### 3. 启动基础设施服务
 
@@ -141,9 +155,25 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 首次启动会自动：
+
 - 创建数据库表
+- 执行版本化数据库迁移
 - 创建默认管理员账号
-- 导入 `app/data/` 目录下的预设文档
+- 预热 Embedding、Milvus 和 BM25 docstore
+- 增量导入 `app/data/` 目录下的预设文档
+
+启用 `PREWARM_INDEX_ON_STARTUP=true` 时，启动会比原先多约 15–25 秒，但应用开始接收请求后，首次检索不需要再次冷加载索引。
+
+默认模型配置：
+
+```env
+LLM_MODEL_NAME=qwen-plus
+LLM_MAX_TOKENS=1024
+COMPLEX_LLM_MODEL_NAME=qwen3.8-max
+COMPLEX_LLM_MAX_TOKENS=2048
+FAST_LLM_MODEL_NAME=qwen-flash
+FAST_LLM_MAX_TOKENS=512
+```
 
 ### 5. 启动前端
 
@@ -182,6 +212,7 @@ Enterprise-Intelligent-QA-Assistant/
 │   │   │   └── workflow.py         # 工作流编排
 │   │   ├── core/                   # 核心基础设施
 │   │   │   ├── database.py         # MySQL 连接
+│   │   │   ├── migrations.py       # 版本化数据库迁移
 │   │   │   └── redis.py            # Redis 连接
 │   │   ├── crud/                   # 数据访问层
 │   │   ├── data/                   # 预设知识库文档（按分类组织）
@@ -207,7 +238,10 @@ Enterprise-Intelligent-QA-Assistant/
 │   │   └── main.py                 # 应用入口
 │   ├── .env.example                # 环境变量模板
 │   ├── requirements.txt            # Python 依赖
-│   └── README.md                   # 项目文档（本文件）
+│   ├── requirements-dev.txt        # 测试依赖
+│   ├── pytest.ini                  # Pytest 配置
+│   ├── tests/                      # 关键链路测试
+│   └── 项目架构与流程详解.md        # 后端架构与流程文档
 ├── frontend/                       # 前端
 │   ├── src/
 │   │   ├── api/                    # API 接口封装
@@ -228,6 +262,7 @@ Enterprise-Intelligent-QA-Assistant/
 │   │   └── main.ts                 # 应用入口
 │   ├── package.json
 │   └── vite.config.ts              # Vite 配置（含 API 代理）
+├── README.md                       # 项目总览（本文件）
 └── .gitignore
 ```
 
@@ -242,7 +277,17 @@ Enterprise-Intelligent-QA-Assistant/
 | POST | `/api/auth/refresh` | 刷新 Access Token | 公开 |
 | GET | `/api/auth/me` | 获取当前用户信息 | 登录 |
 | PUT | `/api/auth/me` | 更新用户信息 | 登录 |
+| DELETE | `/api/auth/me` | 删除当前账号 | 登录 |
 | POST | `/api/auth/logout` | 退出登录 | 登录 |
+| GET | `/api/auth/users/{user_id}` | 获取指定用户 | 管理员 |
+
+Refresh 接口使用 JSON：
+
+```json
+{
+  "refresh_token": "..."
+}
+```
 
 ### 问答接口
 
@@ -253,7 +298,8 @@ Enterprise-Intelligent-QA-Assistant/
 | POST | `/api/qa/upload` | 上传文档 | 管理员 |
 | GET | `/api/qa/documents` | 获取文档列表 | 登录 |
 | GET | `/api/qa/documents/{id}` | 获取文档详情 | 登录 |
-| DELETE | `/api/qa/documents/{id}` | 删除文档 | 登录 |
+| DELETE | `/api/qa/documents/{id}` | 删除文档 | 文档所有者/管理员 |
+| POST | `/api/qa/documents/delete` | 删除当前用户全部私有文档 | 登录 |
 | PUT | `/api/qa/documents/{id}/category` | 更新文档分类 | 管理员 |
 | POST | `/api/qa/documents/{id}/toggle-enabled` | 启用/禁用文档 | 管理员 |
 
@@ -280,10 +326,11 @@ Enterprise-Intelligent-QA-Assistant/
 
 | 方法 | 路径 | 说明 | 权限 |
 |------|------|------|------|
-| GET | `/api/conversation/sessions` | 获取会话列表 | 登录 |
-| POST | `/api/conversation/sessions` | 创建会话 | 登录 |
-| DELETE | `/api/conversation/sessions/{uuid}` | 删除会话 | 登录 |
-| GET | `/api/conversation/{uuid}/messages` | 获取会话消息 | 登录 |
+| GET | `/api/conversations` | 获取会话列表 | 登录 |
+| POST | `/api/conversations` | 创建会话 | 登录 |
+| GET | `/api/conversations/{uuid}` | 获取会话详情 | 会话所有者 |
+| DELETE | `/api/conversations/{uuid}` | 删除会话 | 会话所有者 |
+| GET | `/api/conversations/{uuid}/messages` | 获取会话消息 | 会话所有者 |
 
 ### 工具接口
 
@@ -324,6 +371,27 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
+当前测试覆盖问答、认证刷新、SSE 单次执行、模型分级、增量摘要、文档生命周期、路径权限、数据库迁移和启动预热。
+
+### 启动预热
+
+```env
+PREWARM_INDEX_ON_STARTUP=true
+STRICT_STARTUP_CHECK=false
+```
+
+- `PREWARM_INDEX_ON_STARTUP=true`：应用开始接收请求前加载 Embedding、Milvus 和 BM25。
+- `STRICT_STARTUP_CHECK=false`：Milvus 不可用时记录告警并继续启动。
+- IndexManager 使用线程锁初始化，启动任务和请求不会重复加载索引。
+
+### SSE 与会话记忆
+
+- `/api/qa/ask/stream` 使用 SSE 返回 Token。
+- 工作流只执行一次，没有 Token 事件时直接复用最终状态，不会二次重跑。
+- `answer_complete` 在验证和纠错完成后发送。
+- 最近对话保留 10 条；更早消息由 `qwen-flash` 生成摘要并缓存在 Redis。
+- 摘要使用 `up_to_id` 增量更新，避免每轮重新摘要全部历史。
+
 ### 日志
 
 系统日志存储在 `backend/app/logs/` 目录，每天一个文件，文件名格式为 `app-YYYY-MM-DD.log`（如 `app-2026-07-28.log`），保留 30 天，UTF-8 编码。
@@ -360,6 +428,10 @@ Prompt 模板按节点拆分，独立存放在 `backend/app/prompts/` 目录下�
 - **切分策略**: SmartParagraphSplitter（段落优先 → 句子切分 → 滑动窗口重叠）
 - **去重机制**: 基于 MD5 内容哈希去重
 - **权限隔离**: 全局文档所有用户可见，用户上传文档仅本人和管理员可见
+- **稳定文档 ID**: 每个文件使用内容哈希生成 `doc:<md5>`
+- **增量导入**: 哈希未变化时跳过，`force=true` 时重新索引
+- **删除一致性**: 依次清理 Milvus、BM25、本地文件和 MySQL
+- **重建一致性**: 管理员重建时清除旧集合并以 MySQL 与允许目录重新构建
 
 ### 前端开发
 
